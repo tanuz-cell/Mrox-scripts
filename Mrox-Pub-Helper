@@ -1,0 +1,1777 @@
+--============================================================
+-- Mrox Public Helper v19
+-- Tabs: Main | Helper | ESP
+--============================================================
+
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local GuiService = game:GetService("GuiService")
+local Lighting = game:GetService("Lighting")
+
+local player = Players.LocalPlayer
+local pg = player:WaitForChild("PlayerGui")
+local CoreGui = nil
+pcall(function() CoreGui = game:GetService("CoreGui") end)
+
+local FOLDER = "MroxPublicHelper"
+local CFG = FOLDER .. "/state.json"
+local SRC = FOLDER .. "/src.lua"
+if isfolder and makefolder and not isfolder(FOLDER) then pcall(makefolder, FOLDER) end
+
+local function mroxLog(s)
+    pcall(warn, "[Mrox] " .. tostring(s))
+end
+
+--==================== Platform ====================
+local IS_MOBILE = (function()
+    local t, m, k = UIS.TouchEnabled, UIS.MouseEnabled, UIS.KeyboardEnabled
+    if t and not m and not k then return true end
+    if t and not k and not UIS.GamepadEnabled then
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize
+        if vp and math.min(vp.X, vp.Y) < 800 then return true end
+    end
+    return false
+end)()
+
+--==================== State ====================
+local state = {
+    kickKey = "K", cloneKey = "C",
+    px = 40, py = 40, sx = 0, sy = 0,
+    timerEsp = false, espPlayerEsp = false,
+    antiBee = false,
+    speedBoostOn = false, speedBoostVal = 35,
+    stealSpeedOn = false, stealSpeedVal = 22,
+    brainrotEsp = false, brainrotMin = 0,
+    brainrotRarity = { God = true, Secret = true, OG = true },
+}
+if IS_MOBILE and not (isfile and isfile(CFG)) then state.px = 18; state.py = 70 end
+if isfile and isfile(CFG) then
+    local ok, data = pcall(function() return HttpService:JSONDecode(readfile(CFG)) end)
+    if ok and type(data) == "table" then
+        if data.key and not data.kickKey then data.kickKey = data.key end
+        for k, v in pairs(data) do if state[k] ~= nil then state[k] = v end end
+    end
+end
+state.speedBoostVal = math.clamp(math.floor(tonumber(state.speedBoostVal) or 35), 25, 60)
+state.stealSpeedVal = math.clamp(math.floor(tonumber(state.stealSpeedVal) or 22), 20, 25)
+state.brainrotMin = math.max(0, tonumber(state.brainrotMin) or 0)
+if type(state.brainrotRarity) ~= "table" then
+    state.brainrotRarity = { God = true, Secret = true, OG = true }
+else
+    state.brainrotRarity.God = state.brainrotRarity.God ~= false
+    state.brainrotRarity.Secret = state.brainrotRarity.Secret ~= false
+    state.brainrotRarity.OG = state.brainrotRarity.OG ~= false
+end
+local function persist()
+    if writefile then pcall(writefile, CFG, HttpService:JSONEncode(state)) end
+end
+
+--==================== Number Helpers ====================
+local SUF = {
+    k=1e3, m=1e6, b=1e9, t=1e12,
+    q=1e15, qa=1e15, quad=1e15,
+    qi=1e18, sx=1e21, sp=1e24, oc=1e27, no=1e30,
+    dc=1e33, ud=1e36, dd=1e39, aa=1e42, ab=1e45
+}
+local function stripTags(s)
+    return (tostring(s):gsub("<[^>]->", ""))
+end
+local function parseNum(text)
+    if type(text) ~= "string" then return nil end
+    local s = stripTags(text):lower():gsub(",", ""):gsub("%s+", "")
+    local n, suf = s:match("([%d%.]+)([a-z]*)$")
+    if not n then return nil end
+    local v = tonumber(n); if not v then return nil end
+    local mult = (suf and suf ~= "" and SUF[suf]) or 1
+    return v * mult
+end
+local function fmt(n)
+    if not n or n == 0 then return "0" end
+    local units = {
+        {1e39,"Dd"},{1e36,"Ud"},{1e33,"Dc"},{1e30,"No"},{1e27,"Oc"},{1e24,"Sp"},
+        {1e21,"Sx"},{1e18,"Qi"},{1e15,"Qa"},{1e12,"T"},{1e9,"B"},{1e6,"M"},{1e3,"K"},
+    }
+    for _, u in ipairs(units) do
+        if n >= u[1] then
+            local v = n / u[1]
+            if v >= 100 then return string.format("%.0f%s", v, u[2])
+            elseif v >= 10 then return string.format("%.1f%s", v, u[2])
+            else return string.format("%.2f%s", v, u[2]) end
+        end
+    end
+    return tostring(math.floor(n + 0.5))
+end
+-- [FIX] $ 記号を除去してパース
+local function parseRate(text)
+    if type(text) ~= "string" then return nil end
+    local s = stripTags(text):lower():gsub(",", ""):gsub("%$", "")
+    local patterns = {
+        "^(.-)/s", "^(.-)/sec", "^(.-)/second",
+        "^(.-)per s", "^(.-)per sec", "^(.-)per second",
+    }
+    local before = nil
+    for _, pat in ipairs(patterns) do
+        before = s:match(pat)
+        if before then break end
+    end
+    if not before then return nil end
+    before = before:gsub("^%s+", ""):gsub("%s+$", "")
+    local n, suf = before:match("([%d%.]+)%s*([a-z]*)$")
+    if not n then n, suf = before:match("([%d%.]+)%s*([a-z]*)") end
+    if not n then return nil end
+    local v = tonumber(n); if not v then return nil end
+    local mult = (suf and suf ~= "" and SUF[suf]) or 1
+    return v * mult
+end
+
+--==================== Source Save / Queue ====================
+local sourceSaved = false
+do
+    if type(getsource) == "function" then
+        local ok, s = pcall(getsource)
+        if ok and type(s) == "string" and #s >= 500 and writefile then
+            sourceSaved = pcall(writefile, SRC, s) and true or false
+        end
+    end
+    if not sourceSaved and isfile and isfile(SRC) then sourceSaved = true end
+end
+local function queueReload()
+    if not sourceSaved or not (readfile and loadstring and isfile and isfile(SRC)) then return false end
+    local loader = ('local f=readfile(%q);if f then local fn=loadstring(f);if fn then pcall(fn)end end'):format(SRC)
+    local fns = {}
+    if type(queue_on_teleport) == "function" then table.insert(fns, queue_on_teleport) end
+    if type(queueonteleport) == "function" then table.insert(fns, queueonteleport) end
+    if syn and type(syn.queue_on_teleport) == "function" then table.insert(fns, syn.queue_on_teleport) end
+    for _, fn in ipairs(fns) do if pcall(fn, loader) then return true end end
+    return false
+end
+
+--==================== Cleanup ====================
+if type(_G.__MroxHandles) == "table" then
+    for _, o in ipairs(_G.__MroxHandles) do
+        pcall(function() o:Remove() end)
+    end
+end
+_G.__MroxHandles = {}
+local function trackDrawing(o)
+    table.insert(_G.__MroxHandles, o)
+    return o
+end
+
+for _, nm in ipairs({ "MroxPublicHelperUI", "MroxESPLineGUI", "MroxESPLineGUI_D", "MroxInstantKickerUI", "MroxBrainrotLineGUI" }) do
+    local old = pg:FindFirstChild(nm); if old then old:Destroy() end
+end
+for _, ch in ipairs(pg:GetChildren()) do
+    if ch.Name == "MroxTimerESP" then pcall(function() ch:Destroy() end) end
+end
+for _, d in ipairs(workspace:GetDescendants()) do
+    if d.Name == "MroxESP_PlayerHighlight" or d.Name == "MroxESP_BrainrotHighlight"
+        or d.Name == "MroxESP_BrainrotBillboard" then
+        pcall(function() d:Destroy() end)
+    end
+end
+
+--==================== Screen / World helpers ====================
+local function getInset()
+    local v = Vector2.zero
+    pcall(function() v = GuiService:GetGuiInset() end)
+    return v
+end
+local function viewportToScreen(v)
+    local inset = getInset()
+    return Vector2.new(v.X, v.Y + inset.Y)
+end
+local function worldToScreen(w)
+    local cam = workspace.CurrentCamera
+    if not cam then return nil end
+    local vp, on = cam:WorldToViewportPoint(w)
+    if not on then return nil end
+    return viewportToScreen(Vector2.new(vp.X, vp.Y))
+end
+local function headWorldPos()
+    local char = player.Character
+    local head = char and (char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart"))
+    if head then return head.Position end
+    local cam = workspace.CurrentCamera
+    if cam then return cam.CFrame.Position end
+    return nil
+end
+local function headToScreen()
+    local cam = workspace.CurrentCamera
+    if not cam then return nil end
+    local hp = headWorldPos()
+    if hp then
+        local vp, on = cam:WorldToViewportPoint(hp)
+        if on then return viewportToScreen(Vector2.new(vp.X, vp.Y)) end
+    end
+    local vpSize = cam.ViewportSize
+    return viewportToScreen(Vector2.new(vpSize.X * 0.5, vpSize.Y))
+end
+local NEAR_Z = -0.05
+local function clipAndProject(w1, w2)
+    local cam = workspace.CurrentCamera
+    if not cam then return nil, nil end
+    local r1 = cam.CFrame:PointToObjectSpace(w1)
+    local r2 = cam.CFrame:PointToObjectSpace(w2)
+    local in1 = r1.Z < NEAR_Z
+    local in2 = r2.Z < NEAR_Z
+    if not in1 and not in2 then return nil, nil end
+    if not in1 then
+        local dz = r2.Z - r1.Z
+        if math.abs(dz) < 1e-6 then return nil, nil end
+        r1 = r1:Lerp(r2, (NEAR_Z - r1.Z) / dz)
+    elseif not in2 then
+        local dz = r1.Z - r2.Z
+        if math.abs(dz) < 1e-6 then return nil, nil end
+        r2 = r2:Lerp(r1, (NEAR_Z - r2.Z) / dz)
+    end
+    local p1w = cam.CFrame:PointToWorldSpace(r1)
+    local p2w = cam.CFrame:PointToWorldSpace(r2)
+    local s1 = cam:WorldToViewportPoint(p1w)
+    local s2 = cam:WorldToViewportPoint(p2w)
+    return viewportToScreen(Vector2.new(s1.X, s1.Y)), viewportToScreen(Vector2.new(s2.X, s2.Y))
+end
+
+local function getScanRoots()
+    local roots = { workspace, pg }
+    if CoreGui then
+        local ok = pcall(function() CoreGui:GetChildren() end)
+        if ok then table.insert(roots, CoreGui) end
+    end
+    return roots
+end
+
+--==================== Label / Sign resolution ====================
+local function isVis(lbl)
+    if not lbl or not lbl.Parent then return false end
+    local cur = lbl
+    while cur and cur ~= game do
+        if cur:IsA("GuiObject") then
+            if not cur.Visible then return false end
+        elseif cur:IsA("LayerCollector") then
+            if not cur.Enabled then return false end
+        end
+        cur = cur.Parent
+    end
+    return true
+end
+
+local function getGuiAdornee(gui)
+    if not gui then return nil end
+    if gui:IsA("BillboardGui") or gui:IsA("SurfaceGui") then
+        local ok, ad = pcall(function() return gui.Adornee end)
+        if ok then return ad end
+    end
+    return nil
+end
+
+local function resolveFromLabel(label)
+    local gui = nil
+    local cur = label
+    while cur and cur ~= workspace do
+        if cur:IsA("BillboardGui") or cur:IsA("SurfaceGui") then gui = cur break end
+        cur = cur.Parent
+    end
+    local function partFrom(o)
+        if not o then return nil end
+        if o:IsA("BasePart") then return o end
+        if o:IsA("Model") then return o.PrimaryPart or o:FindFirstChildWhichIsA("BasePart", true) end
+        if o:IsA("Attachment") then return o.Parent end
+        return nil
+    end
+    local part = nil
+    if gui then
+        part = partFrom(gui.Adornee)
+        if not part then
+            local p = gui.Parent
+            while p and p ~= workspace do
+                if p:IsA("BasePart") then part = p break end
+                if p:IsA("Model") then
+                    part = p.PrimaryPart or p:FindFirstChildWhichIsA("BasePart", true)
+                    if part then break end
+                end
+                p = p.Parent
+            end
+        end
+    end
+    if not part then
+        local p = label.Parent
+        while p and p ~= workspace do
+            if p:IsA("BasePart") then part = p break end
+            if p:IsA("Model") then
+                part = p.PrimaryPart or p:FindFirstChildWhichIsA("BasePart", true)
+                if part then break end
+            end
+            p = p.Parent
+        end
+    end
+    if part then return part, gui end
+    return nil, gui
+end
+
+local function billboardHasYourBase(gui)
+    if not gui then return false end
+    local ok, desc = pcall(function() return gui:GetDescendants() end)
+    if not ok or not desc then return false end
+    for _, d in ipairs(desc) do
+        if d:IsA("ImageLabel") or d:IsA("ImageButton") then
+            local nm = (d.Name or ""):lower():gsub("[%s_%-]", "")
+            if nm:find("yourbase", 1, true) then return true end
+        elseif d:IsA("TextLabel") or d:IsA("TextButton") then
+            local t = stripTags(d.Text or ""):lower():gsub("%s+", " ")
+            if t:find("your base", 1, true) then return true end
+        end
+    end
+    return false
+end
+
+local signsCache = { t = -1, list = {} }
+local function getSigns()
+    if tick() - signsCache.t < 2.0 then return signsCache.list end
+    local list = {}
+    local myN = (player.Name or ""):lower()
+    local myD = (player.DisplayName or ""):lower()
+    for _, root in ipairs(getScanRoots()) do
+        local ok, desc = pcall(function() return root:GetDescendants() end)
+        if ok and desc then
+            for _, d in ipairs(desc) do
+                local isSign, isOwn, txt = false, false, nil
+                if (d:IsA("TextLabel") or d:IsA("TextButton")) and type(d.Text) == "string" then
+                    txt = stripTags(d.Text)
+                    local tl = " " .. txt:lower():gsub("%s+", " ") .. " "
+                    if tl:find("your base", 1, true) then
+                        isSign, isOwn = true, true
+                    elseif tl:find("'s base", 1, true) or tl:find("’s base", 1, true) then
+                        isSign = true
+                        if myN ~= "" and tl:find(myN, 1, true) then isOwn = true end
+                        if myD ~= "" and tl:find(myD, 1, true) then isOwn = true end
+                    end
+                elseif d:IsA("ImageLabel") or d:IsA("ImageButton") then
+                    local nm = (d.Name or ""):lower():gsub("[%s_%-]", "")
+                    if nm:find("yourbase", 1, true) then
+                        isSign, isOwn = true, true
+                        txt = "YOUR BASE"
+                    end
+                end
+                if isSign and txt then
+                    local part, gui = resolveFromLabel(d)
+                    local pos = part and part.Position or nil
+                    if not pos and gui then
+                        local ad = getGuiAdornee(gui)
+                        if ad then
+                            if ad:IsA("BasePart") then pos = ad.Position
+                            elseif ad:IsA("Model") then pos = ad:GetPivot().Position
+                            elseif ad:IsA("Attachment") then pos = ad.WorldPosition
+                            end
+                        end
+                    end
+                    if not isOwn and gui and billboardHasYourBase(gui) then
+                        isOwn = true
+                    end
+                    if pos then
+                        table.insert(list, {
+                            pos = pos, part = part, gui = gui,
+                            own = isOwn, label = d, text = txt,
+                        })
+                    end
+                end
+            end
+        end
+    end
+    signsCache.t = tick()
+    signsCache.list = list
+    return list
+end
+
+--==================== Timer ESP ====================
+local timerGuis = {}
+local function clearTimerGuis()
+    for _, bb in pairs(timerGuis) do
+        pcall(function() bb:Destroy() end)
+    end
+    timerGuis = {}
+end
+
+-- [FIX] Locked: のコロン対応 + 秒数抽出
+local function parseTimerText(raw)
+    if type(raw) ~= "string" then return nil, nil end
+    local low = stripTags(raw):lower():gsub("%s+", " ")
+    if low:find("locked", 1, true) then
+        local time = low:match("(%d+)%s*s")
+        if not time then time = low:match("(%d+)%s*sec") end
+        if not time then time = low:match("(%d+)") end
+        return "locked", time and tonumber(time) or nil
+    end
+    if low:find("lock base", 1, true) then return "unlocked", nil end
+    if low:find("unlocked", 1, true) then return "unlocked", nil end
+    if low:find("ready", 1, true) then return "unlocked", nil end
+    return nil, nil
+end
+
+-- [FIX] 同じBillboardGui内から秒数を探すフォールバック
+local function findTimeInGui(gui, skipLabel)
+    if not gui then return nil end
+    local ok, desc = pcall(function() return gui:GetDescendants() end)
+    if not ok or not desc then return nil end
+    for _, sub in ipairs(desc) do
+        if sub ~= skipLabel and (sub:IsA("TextLabel") or sub:IsA("TextButton")) then
+            local t = stripTags(sub.Text or ""):lower()
+            local tm = t:match("^(%d+)%s*s$") or t:match("^(%d+)%s*sec$") or t:match("(%d+)%s*s")
+            if tm then return tonumber(tm) end
+        end
+    end
+    return nil
+end
+
+local function scanTimers()
+    if not state.timerEsp then clearTimerGuis(); return end
+    local signs = getSigns()
+    local lockLabels = {}
+    for _, root in ipairs(getScanRoots()) do
+        local ok, desc = pcall(function() return root:GetDescendants() end)
+        if ok and desc then
+            for _, d in ipairs(desc) do
+                if (d:IsA("TextLabel") or d:IsA("TextButton")) and type(d.Text) == "string" then
+                    if isVis(d) then
+                        local kind, time = parseTimerText(d.Text)
+                        if kind then
+                            local part, gui = resolveFromLabel(d)
+                            local pos = part and part.Position or nil
+                            if not pos and gui then
+                                local ad = getGuiAdornee(gui)
+                                if ad then
+                                    if ad:IsA("BasePart") then pos = ad.Position
+                                    elseif ad:IsA("Model") then pos = ad:GetPivot().Position
+                                    elseif ad:IsA("Attachment") then pos = ad.WorldPosition
+                                    end
+                                end
+                            end
+                            -- [FIX] Locked で秒数がなければ同じgui内から探す
+                            if kind == "locked" and not time and gui then
+                                time = findTimeInGui(gui, d)
+                            end
+                            if pos then
+                                table.insert(lockLabels, {
+                                    label = d, kind = kind, time = time,
+                                    raw = stripTags(d.Text),
+                                    pos = pos, part = part, gui = gui,
+                                })
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local used = {}
+    local result = {}
+    for _, sign in ipairs(signs) do
+        if not sign.own and sign.pos then
+            local candidates = {}
+            for i, ll in ipairs(lockLabels) do
+                if not used[i] then
+                    local d = (ll.pos - sign.pos).Magnitude
+                    if d < 150 then
+                        table.insert(candidates, { idx = i, dist = d, label = ll })
+                    end
+                end
+            end
+            table.sort(candidates, function(a, b)
+                local aLocked = a.label.kind == "locked" and 1 or 0
+                local bLocked = b.label.kind == "locked" and 1 or 0
+                if aLocked ~= bLocked then return aLocked > bLocked end
+                return a.dist < b.dist
+            end)
+            if candidates[1] then
+                used[candidates[1].idx] = true
+                table.insert(result, { sign = sign, lock = candidates[1].label })
+            end
+        end
+    end
+    local newGuis = {}
+    for _, item in ipairs(result) do
+        local part = item.lock.part
+        if not part and item.lock.gui then
+            local ad = getGuiAdornee(item.lock.gui)
+            if ad then
+                if ad:IsA("BasePart") then part = ad
+                elseif ad:IsA("Model") then part = ad.PrimaryPart or ad:FindFirstChildWhichIsA("BasePart", true)
+                elseif ad:IsA("Attachment") then part = ad.Parent
+                end
+            end
+        end
+        if part then
+            local key = tostring(part)
+            local bb = timerGuis[key]
+            if not bb or not bb.Parent then
+                bb = Instance.new("BillboardGui")
+                bb.Name = "MroxTimerESP"
+                bb.AlwaysOnTop = true
+                bb.Size = UDim2.fromOffset(260, 70)
+                bb.StudsOffset = Vector3.new(0, 6, 0)
+                bb.Parent = pg
+                local tl = Instance.new("TextLabel")
+                tl.BackgroundTransparency = 1
+                tl.Size = UDim2.fromScale(1, 1)
+                tl.Font = Enum.Font.GothamBlack
+                tl.TextScaled = true
+                tl.TextStrokeTransparency = 0
+                tl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+                tl.Parent = bb
+                timerGuis[key] = bb
+            end
+            bb.Adornee = part
+            bb.Enabled = true
+            local tl = bb:FindFirstChildOfClass("TextLabel")
+            if tl then
+                if item.lock.kind == "unlocked" then
+                    tl.TextColor3 = Color3.fromRGB(100, 255, 100)
+                    tl.Text = "Unlocked"
+                else
+                    tl.TextColor3 = Color3.fromRGB(255, 100, 100)
+                    if item.lock.time then
+                        tl.Text = string.format("Locked %ds", item.lock.time)
+                    else
+                        tl.Text = "Locked"
+                    end
+                end
+            end
+            newGuis[key] = bb
+        end
+    end
+    for key, bb in pairs(timerGuis) do
+        if not newGuis[key] then
+            pcall(function() bb:Destroy() end)
+        end
+    end
+    timerGuis = newGuis
+end
+
+--==================== Player ESP ====================
+local peConns, peHls = {}, {}
+local function peApply(plr)
+    if plr == player then return end
+    local char = plr.Character
+    if not char then return end
+    local hl = peHls[plr]
+    if hl and hl.Parent == char then return end
+    if hl then hl:Destroy() end
+    local h = Instance.new("Highlight")
+    h.Name = "MroxESP_PlayerHighlight"
+    h.FillColor = Color3.fromRGB(120, 220, 255)
+    h.FillTransparency = 0.55
+    h.OutlineColor = Color3.fromRGB(120, 220, 255)
+    h.OutlineTransparency = 0
+    h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    h.Adornee = char
+    h.Parent = char
+    peHls[plr] = h
+end
+local function peRemove(plr)
+    local h = peHls[plr]; if h then h:Destroy() end
+    peHls[plr] = nil
+end
+local function peClear()
+    for _, h in pairs(peHls) do if h then h:Destroy() end end
+    peHls = {}
+end
+local function peBind(plr)
+    table.insert(peConns, plr.CharacterAdded:Connect(function()
+        task.wait(0.15)
+        if state.espPlayerEsp then peApply(plr) end
+    end))
+end
+local function peSet(on)
+    if on then
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= player then peApply(p); peBind(p) end
+        end
+        table.insert(peConns, Players.PlayerAdded:Connect(function(p)
+            if p ~= player then peBind(p) end
+        end))
+        table.insert(peConns, Players.PlayerRemoving:Connect(peRemove))
+    else
+        for _, c in ipairs(peConns) do c:Disconnect() end
+        peConns = {}; peClear()
+    end
+end
+
+--==================== Brainrot ESP ====================
+local brHL, brBB, brName, brVal
+local brTarget = nil
+local brScanNext = 0
+local brLastWarn = 0
+local BR = { ready = false }
+
+local function brMake()
+    if BR.ready then return end
+    BR.ready = true
+    local h = Instance.new("Highlight")
+    h.Name = "MroxESP_BrainrotHighlight"
+    h.FillColor = Color3.fromRGB(255, 215, 90)
+    h.FillTransparency = 0.45
+    h.OutlineColor = Color3.fromRGB(255, 240, 180)
+    h.OutlineTransparency = 0
+    h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    h.Enabled = false
+    h.Parent = pg
+    brHL = h
+
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "MroxESP_BrainrotBillboard"
+    bb.AlwaysOnTop = true
+    bb.Size = UDim2.fromOffset(IS_MOBILE and 240 or 340, IS_MOBILE and 85 or 115)
+    bb.StudsOffset = Vector3.new(0, 9, 0)
+    bb.Enabled = false
+    bb.Parent = pg
+    local nl = Instance.new("TextLabel")
+    nl.BackgroundTransparency = 1
+    nl.Size = UDim2.new(1, 0, 0.58, 0)
+    nl.Position = UDim2.fromScale(0, 0)
+    nl.Font = Enum.Font.GothamBlack
+    nl.TextScaled = true
+    nl.TextColor3 = Color3.fromRGB(255, 245, 200)
+    nl.TextStrokeColor3 = Color3.fromRGB(20, 30, 40)
+    nl.TextStrokeTransparency = 0
+    nl.Parent = bb
+    local vl = Instance.new("TextLabel")
+    vl.BackgroundTransparency = 1
+    vl.Size = UDim2.new(1, 0, 0.42, 0)
+    vl.Position = UDim2.fromScale(0, 0.56)
+    vl.Font = Enum.Font.GothamBold
+    vl.TextScaled = true
+    vl.TextColor3 = Color3.fromRGB(120, 235, 255)
+    vl.TextStrokeColor3 = Color3.fromRGB(20, 30, 40)
+    vl.TextStrokeTransparency = 0
+    vl.Parent = bb
+    brBB, brName, brVal = bb, nl, vl
+end
+local function brHide()
+    if brHL then brHL.Enabled = false; brHL.Adornee = nil end
+    if brBB then brBB.Enabled = false; brBB.Adornee = nil end
+end
+
+-- [FIX] ScreenGuiを無視してBillboardGuiを探す
+local function resolveOwner(label)
+    local gui = nil
+    local cur = label
+    while cur and cur ~= workspace do
+        if cur:IsA("BillboardGui") or cur:IsA("SurfaceGui") then
+            gui = cur; break
+        end
+        cur = cur.Parent
+    end
+    local ownerModel, part = nil, nil
+    local function fromObj(o)
+        if not o then return end
+        if o:IsA("Model") then
+            ownerModel = o
+            part = o.PrimaryPart
+            if not part then
+                local bestPart, bestSize = nil, math.huge
+                for _, d in ipairs(o:GetDescendants()) do
+                    if d:IsA("BasePart") then
+                        local sz = d.Size.Magnitude
+                        if sz < bestSize then bestSize = sz; bestPart = d end
+                    end
+                end
+                part = bestPart or o:FindFirstChildWhichIsA("BasePart", true)
+            end
+        elseif o:IsA("BasePart") then
+            part = o
+            local m = o:FindFirstAncestorOfClass("Model")
+            ownerModel = m or o
+        elseif o:IsA("Attachment") then
+            part = o.Parent
+            if part then ownerModel = part:FindFirstAncestorOfClass("Model") or part end
+        end
+    end
+    if gui and (gui:IsA("BillboardGui") or gui:IsA("SurfaceGui")) then
+        local ok, ad = pcall(function() return gui.Adornee end)
+        if ok then fromObj(ad) end
+    end
+    if not part then
+        local p = label.Parent
+        while p and p ~= workspace and p ~= game do
+            if p:IsA("BasePart") then fromObj(p) break end
+            if p:IsA("Model") then fromObj(p) break end
+            p = p.Parent
+        end
+    end
+    if not part and gui then
+        local p = gui.Parent
+        while p and p ~= workspace and p ~= game do
+            if p:IsA("BasePart") then fromObj(p) break end
+            if p:IsA("Model") then fromObj(p) break end
+            p = p.Parent
+        end
+    end
+    return ownerModel, part, gui
+end
+
+local function detectRarity(ownerModel, part, gui)
+    local found = {}
+    local function inspect(txt)
+        if type(txt) ~= "string" then return end
+        local l = " " .. stripTags(txt):lower():gsub("%s+", " ") .. " "
+        if l:find("brainrot god", 1, true) or l:find(" god ", 1, true) then found.God = true
+        elseif l:find("secret", 1, true) then found.Secret = true
+        elseif l:find(" og ", 1, true) then found.OG = true end
+    end
+    if ownerModel and #ownerModel:GetChildren() <= 80 then
+        inspect(ownerModel.Name)
+        pcall(function()
+            for _, a in ipairs(ownerModel:GetAttributes()) do
+                local v = ownerModel:GetAttribute(a)
+                if type(v) == "string" then inspect(v) end
+            end
+        end)
+        local ok, desc = pcall(function() return ownerModel:GetDescendants() end)
+        if ok and desc and #desc <= 200 then
+            for _, d in ipairs(desc) do
+                if d:IsA("TextLabel") or d:IsA("TextButton") then inspect(d.Text)
+                elseif d:IsA("StringValue") then inspect(d.Value) end
+                if found.God or found.Secret or found.OG then break end
+            end
+        end
+    end
+    if not (found.God or found.Secret or found.OG) and gui then
+        local ok, desc = pcall(function() return gui:GetDescendants() end)
+        if ok and desc then
+            for _, d in ipairs(desc) do
+                if d:IsA("TextLabel") or d:IsA("TextButton") then inspect(d.Text) end
+                if found.God or found.Secret or found.OG then break end
+            end
+        end
+    end
+    if part then
+        pcall(function()
+            for _, a in ipairs(part:GetAttributes()) do
+                local v = part:GetAttribute(a)
+                if type(v) == "string" then inspect(v) end
+            end
+        end)
+    end
+    if found.God then return "God" end
+    if found.Secret then return "Secret" end
+    if found.OG then return "OG" end
+    return nil
+end
+
+local function findBrainrotName(ownerModel, rateLabel, gui)
+    local function scan(root)
+        local ok, desc = pcall(function() return root:GetDescendants() end)
+        if not ok or not desc then return nil end
+        for _, d in ipairs(desc) do
+            if (d:IsA("TextLabel") or d:IsA("TextButton")) and d ~= rateLabel then
+                local t = stripTags(d.Text or "")
+                if #t > 1 and #t < 40 then
+                    local l = t:lower()
+                    if not l:find("/s", 1, true) and not l:find("$", 1, true)
+                        and not l:find("secret", 1, true) and not l:find("god", 1, true)
+                        and not l:find("offline", 1, true) and l ~= "og" and l ~= "v" then
+                        return t
+                    end
+                end
+            end
+        end
+        return nil
+    end
+    if gui then
+        local n = scan(gui); if n then return n end
+    end
+    if ownerModel and #ownerModel:GetChildren() <= 80 then
+        local n = scan(ownerModel); if n then return n end
+        return ownerModel.Name
+    end
+    return "Brainrot"
+end
+
+local function nearestSign(pos, signs)
+    local best, bestD = nil, math.huge
+    for _, s in ipairs(signs) do
+        local d = (s.pos - pos).Magnitude
+        if d < bestD then bestD = d; best = s end
+    end
+    return best, bestD
+end
+
+-- [FIX] seenキーをラベル自体に変更（重複スキップ解消）
+local function scanBrainrots()
+    brTarget = nil
+    if not state.brainrotEsp then return end
+    local signs = getSigns()
+    local seen, cands = {}, {}
+    local cntRate, cntNoOwner, cntOwn, cntNoBase, cntNoRarity = 0, 0, 0, 0, 0
+    local samples = {}
+    for _, root in ipairs(getScanRoots()) do
+        local ok, desc = pcall(function() return root:GetDescendants() end)
+        if ok and desc then
+            for _, d in ipairs(desc) do
+                if d:IsA("TextLabel") or d:IsA("TextButton") then
+                    local txt = d.Text
+                    if type(txt) == "string" then
+                        local earn = parseRate(txt)
+                        if earn and earn >= state.brainrotMin then
+                            cntRate = cntRate + 1
+                            if #samples < 4 then table.insert(samples, stripTags(txt)) end
+                            local ownerModel, part, gui = resolveOwner(d)
+                            if not part then
+                                cntNoOwner = cntNoOwner + 1
+                            else
+                                -- [FIX] ラベル自体をキーにする（重複スキップ解消）
+                                local key = tostring(d)
+                                if not seen[key] then
+                                    seen[key] = true
+                                    local sign, dist = nearestSign(part.Position, signs)
+                                    if sign and dist <= 2000 then
+                                        if sign.own then
+                                            cntOwn = cntOwn + 1
+                                        else
+                                            local rarity = detectRarity(ownerModel, part, gui)
+                                            if rarity and state.brainrotRarity[rarity] then
+                                                table.insert(cands, {
+                                                    owner = ownerModel or part,
+                                                    part = part,
+                                                    gui = gui,
+                                                    name = findBrainrotName(ownerModel, d, gui),
+                                                    earnings = earn,
+                                                    rarity = rarity,
+                                                })
+                                            else
+                                                cntNoRarity = cntNoRarity + 1
+                                            end
+                                        end
+                                    else
+                                        cntNoBase = cntNoBase + 1
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    table.sort(cands, function(a, b) return a.earnings > b.earnings end)
+    brTarget = cands[1]
+    if tick() - brLastWarn > 5 then
+        brLastWarn = tick()
+        if not brTarget then
+            mroxLog(string.format("Brainrot 0: cands=%d rate=%d noOwner=%d own=%d noBase=%d noRarity=%d signs=%d min=%s samples=[%s]",
+                #cands, cntRate, cntNoOwner, cntOwn, cntNoBase, cntNoRarity, #signs, fmt(state.brainrotMin),
+                table.concat(samples, " | ")))
+        else
+            mroxLog(string.format("Brainrot target: %s $%s/s [%s] (cands=%d)",
+                tostring(brTarget.name), fmt(brTarget.earnings), tostring(brTarget.rarity), #cands))
+        end
+    end
+end
+
+--==================== Brainrot Line ====================
+local DRAW_OK = false
+pcall(function()
+    local l = Drawing.new("Line"); l.Visible = false; l:Remove()
+    DRAW_OK = true
+end)
+local brlGui = Instance.new("ScreenGui")
+brlGui.Name = "MroxBrainrotLineGUI"
+brlGui.IgnoreGuiInset = true
+brlGui.ResetOnSpawn = false
+brlGui.DisplayOrder = 2147483647
+brlGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+brlGui.Parent = pg
+
+local BRL = { ready = false }
+local function brlMake()
+    if BRL.ready then return end
+    BRL.ready = true
+    if DRAW_OK then
+        local function mk(t, col, tr)
+            local l = trackDrawing(Drawing.new("Line"))
+            l.Thickness = t; l.Color = col; l.Transparency = tr; l.Visible = false
+            return l
+        end
+        BRL.glow = mk(14, Color3.fromRGB(255,215,90), 0.5)
+        BRL.mid  = mk(8,  Color3.fromRGB(255,230,120), 0.8)
+        BRL.core = mk(4,  Color3.fromRGB(255,255,230), 1)
+        BRL.mode = "drawing"
+    else
+        local function mkf(tr, col)
+            local f = Instance.new("Frame")
+            f.AnchorPoint = Vector2.new(0.5, 0.5)
+            f.BorderSizePixel = 0
+            f.BackgroundColor3 = col or Color3.fromRGB(255, 215, 90)
+            f.BackgroundTransparency = tr
+            f.Visible = false
+            f.ZIndex = 100
+            f.Parent = brlGui
+            return f
+        end
+        BRL.fGlow = mkf(0.5)
+        BRL.fMid  = mkf(0.15)
+        BRL.fCore = mkf(0, Color3.fromRGB(255, 255, 230))
+        BRL.mode = "frame"
+    end
+end
+local function brlHide()
+    if BRL.mode == "drawing" then
+        if BRL.glow then BRL.glow.Visible = false end
+        if BRL.mid then BRL.mid.Visible = false end
+        if BRL.core then BRL.core.Visible = false end
+    elseif BRL.mode == "frame" then
+        if BRL.fGlow then BRL.fGlow.Visible = false end
+        if BRL.fMid then BRL.fMid.Visible = false end
+        if BRL.fCore then BRL.fCore.Visible = false end
+    end
+end
+local function frameLine(f, from, to, thick)
+    if not f then return end
+    local d = to - from
+    local dist = d.Magnitude
+    if dist < 1 then f.Visible = false; return end
+    f.Visible = true
+    f.Position = UDim2.new(0, (from.X + to.X) * 0.5, 0, (from.Y + to.Y) * 0.5)
+    f.Size = UDim2.new(0, dist, 0, thick)
+    f.Rotation = math.deg(math.atan2(d.Y, d.X))
+end
+local function brlDraw(s1, s2)
+    if not BRL.ready then return end
+    if not s1 or not s2 then brlHide(); return end
+    if BRL.mode == "drawing" then
+        BRL.glow.From = s1; BRL.glow.To = s2; BRL.glow.Visible = true
+        BRL.mid.From = s1;  BRL.mid.To = s2;  BRL.mid.Visible = true
+        BRL.core.From = s1; BRL.core.To = s2; BRL.core.Visible = true
+    elseif BRL.mode == "frame" then
+        frameLine(BRL.fGlow, s1, s2, 14)
+        frameLine(BRL.fMid,  s1, s2, 8)
+        frameLine(BRL.fCore, s1, s2, 4)
+    end
+end
+
+--==================== Main UI ====================
+local W        = IS_MOBILE and 175 or 265
+local TITLE_H  = IS_MOBILE and 22 or 30
+local TAB_H    = IS_MOBILE and 22 or 26
+local ROW_H    = IS_MOBILE and 22 or 34
+local GAP      = IS_MOBILE and 2 or 4
+local RADIUS   = IS_MOBILE and 5 or 8
+local FONT_SZ  = IS_MOBILE and 10 or 13
+local SMALL_SZ = IS_MOBILE and 9 or 12
+local MAX_ROWS = 5
+local PAGE_Y = TITLE_H + TAB_H + 4
+local PAGE_H = MAX_ROWS * ROW_H + (MAX_ROWS - 1) * GAP
+local FRAME_H = PAGE_Y + PAGE_H + 8
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "MroxPublicHelperUI"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.DisplayOrder = 9999
+gui.Parent = pg
+
+local frame = Instance.new("Frame", gui)
+frame.Size = UDim2.fromOffset(W, FRAME_H)
+frame.Position = UDim2.new(state.sx, state.px, state.sy, state.py)
+frame.BackgroundColor3 = Color3.fromRGB(245, 252, 255)
+frame.BackgroundTransparency = 0.15
+frame.BorderSizePixel = 0
+frame.Active = true
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, RADIUS)
+local stroke = Instance.new("UIStroke", frame)
+stroke.Color = Color3.fromRGB(120, 220, 255); stroke.Thickness = 1.5; stroke.Transparency = 0.2
+
+local title = Instance.new("Frame", frame)
+title.Size = UDim2.new(1, 0, 0, TITLE_H)
+title.BackgroundColor3 = Color3.fromRGB(130, 220, 255)
+title.BackgroundTransparency = 0.15; title.BorderSizePixel = 0
+Instance.new("UICorner", title).CornerRadius = UDim.new(0, RADIUS)
+local tf = Instance.new("Frame", title)
+tf.Size = UDim2.new(1, 0, 0, RADIUS); tf.Position = UDim2.new(0, 0, 1, -RADIUS)
+tf.BackgroundColor3 = Color3.fromRGB(130, 220, 255); tf.BackgroundTransparency = 0.15; tf.BorderSizePixel = 0
+local titleText = Instance.new("TextLabel", title)
+titleText.Size = UDim2.new(1, -12, 1, 0); titleText.Position = UDim2.fromOffset(8, 0)
+titleText.BackgroundTransparency = 1
+titleText.Text = "Mrox Public Helper"
+titleText.TextColor3 = Color3.fromRGB(255, 255, 255)
+titleText.TextXAlignment = Enum.TextXAlignment.Left
+titleText.Font = Enum.Font.GothamBold
+titleText.TextSize = IS_MOBILE and 11 or 14
+
+local tabRow = Instance.new("Frame", frame)
+tabRow.Size = UDim2.new(1, -12, 0, TAB_H)
+tabRow.Position = UDim2.fromOffset(6, TITLE_H + 2)
+tabRow.BackgroundTransparency = 1; tabRow.BorderSizePixel = 0
+local function makeTab(posX, text)
+    local b = Instance.new("TextButton", tabRow)
+    b.Size = UDim2.new(1/3, -2, 1, 0); b.Position = UDim2.new(posX, 0, 0, 0)
+    b.BackgroundColor3 = Color3.fromRGB(255, 255, 255); b.BackgroundTransparency = 0.1
+    b.TextColor3 = Color3.fromRGB(40, 140, 190)
+    b.Font = Enum.Font.GothamBold; b.TextSize = SMALL_SZ; b.Text = text
+    b.AutoButtonColor = true
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, IS_MOBILE and 3 or 5)
+    return b
+end
+local tabMainBtn, tabHelperBtn, tabEspBtn = makeTab(0, "Main"), makeTab(1/3, "Helper"), makeTab(2/3, "ESP")
+
+local mainPage = Instance.new("Frame", frame)
+mainPage.Size = UDim2.new(1, 0, 0, PAGE_H); mainPage.Position = UDim2.fromOffset(0, PAGE_Y)
+mainPage.BackgroundTransparency = 1; mainPage.BorderSizePixel = 0
+local helperPage = Instance.new("Frame", frame)
+helperPage.Size = UDim2.new(1, 0, 0, PAGE_H); helperPage.Position = UDim2.fromOffset(0, PAGE_Y)
+helperPage.BackgroundTransparency = 1; helperPage.BorderSizePixel = 0; helperPage.Visible = false
+local espPage = Instance.new("Frame", frame)
+espPage.Size = UDim2.new(1, 0, 0, PAGE_H); espPage.Position = UDim2.fromOffset(0, PAGE_Y)
+espPage.BackgroundTransparency = 1; espPage.BorderSizePixel = 0; espPage.Visible = false
+
+local function makeMainRow(parent, y, text, keyName, color)
+    local main = Instance.new("TextButton", parent)
+    main.BackgroundColor3 = color; main.BackgroundTransparency = 0.1
+    main.TextColor3 = Color3.fromRGB(255, 255, 255)
+    main.Font = Enum.Font.GothamBold; main.TextSize = FONT_SZ; main.Text = text
+    main.AutoButtonColor = true
+    if IS_MOBILE then
+        main.Size = UDim2.new(1, -12, 0, ROW_H); main.Position = UDim2.new(0, 6, 0, y)
+    else
+        main.Size = UDim2.new(0.7, -12, 0, ROW_H); main.Position = UDim2.new(0, 8, 0, y)
+    end
+    Instance.new("UICorner", main).CornerRadius = UDim.new(0, IS_MOBILE and 4 or 6)
+    local keyBtn
+    if not IS_MOBILE then
+        keyBtn = Instance.new("TextButton", parent)
+        keyBtn.Size = UDim2.new(0.3, -12, 0, ROW_H); keyBtn.Position = UDim2.new(1, -8, 0, y)
+        keyBtn.AnchorPoint = Vector2.new(1, 0)
+        keyBtn.BackgroundColor3 = Color3.fromRGB(255, 255, 255); keyBtn.BackgroundTransparency = 0.1
+        keyBtn.TextColor3 = Color3.fromRGB(40, 140, 190)
+        keyBtn.Font = Enum.Font.GothamMedium; keyBtn.TextSize = SMALL_SZ; keyBtn.Text = keyName
+        Instance.new("UICorner", keyBtn).CornerRadius = UDim.new(0, 6)
+    end
+    return main, keyBtn
+end
+local cloneBtn, cloneKeyBtn = makeMainRow(mainPage, 0, "Instant Clone", state.cloneKey, Color3.fromRGB(130, 220, 255))
+local kickBtn,  kickKeyBtn  = makeMainRow(mainPage, ROW_H + GAP, "Kick to Menu", state.kickKey, Color3.fromRGB(120, 210, 250))
+
+local function makeToggleRow(parent, y, label, stateKey, setter)
+    local b = Instance.new("TextButton", parent)
+    b.Size = UDim2.new(1, -12, 0, ROW_H); b.Position = UDim2.new(0, 6, 0, y)
+    b.BackgroundColor3 = Color3.fromRGB(255, 255, 255); b.BackgroundTransparency = 0.1
+    b.TextColor3 = Color3.fromRGB(40, 140, 190)
+    b.Font = Enum.Font.GothamMedium; b.TextSize = FONT_SZ; b.Text = label
+    b.AutoButtonColor = true
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, IS_MOBILE and 4 or 6)
+    local function refresh()
+        if state[stateKey] then
+            b.BackgroundColor3 = Color3.fromRGB(120, 210, 250); b.TextColor3 = Color3.fromRGB(255, 255, 255)
+        else
+            b.BackgroundColor3 = Color3.fromRGB(255, 255, 255); b.TextColor3 = Color3.fromRGB(40, 140, 190)
+        end
+    end
+    refresh()
+    b.MouseButton1Click:Connect(function()
+        state[stateKey] = not state[stateKey]
+        if setter then setter(state[stateKey]) end
+        persist(); refresh()
+    end)
+    return b, refresh
+end
+
+local function makeSpeedRow(parent, y, label, toggleKey, valueKey, minV, maxV)
+    local b = Instance.new("TextButton", parent)
+    b.Size = UDim2.new(0.62, -12, 0, ROW_H); b.Position = UDim2.new(0, 6, 0, y)
+    b.BackgroundColor3 = Color3.fromRGB(255, 255, 255); b.BackgroundTransparency = 0.1
+    b.TextColor3 = Color3.fromRGB(40, 140, 190)
+    b.Font = Enum.Font.GothamMedium; b.TextSize = FONT_SZ; b.Text = label
+    b.AutoButtonColor = true
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, IS_MOBILE and 4 or 6)
+    local box = Instance.new("TextBox", parent)
+    box.Size = UDim2.new(0.38, -12, 0, ROW_H); box.Position = UDim2.new(1, -6, 0, y); box.AnchorPoint = Vector2.new(1, 0)
+    box.BackgroundColor3 = Color3.fromRGB(255, 255, 255); box.BackgroundTransparency = 0.1
+    box.TextColor3 = Color3.fromRGB(40, 140, 190)
+    box.Font = Enum.Font.GothamBold; box.TextSize = FONT_SZ
+    box.Text = tostring(state[valueKey]); box.ClearTextOnFocus = false
+    Instance.new("UICorner", box).CornerRadius = UDim.new(0, IS_MOBILE and 4 or 6)
+    local function refresh()
+        if state[toggleKey] then
+            b.BackgroundColor3 = Color3.fromRGB(120, 210, 250); b.TextColor3 = Color3.fromRGB(255, 255, 255)
+        else
+            b.BackgroundColor3 = Color3.fromRGB(255, 255, 255); b.TextColor3 = Color3.fromRGB(40, 140, 190)
+        end
+    end
+    refresh()
+    b.MouseButton1Click:Connect(function() state[toggleKey] = not state[toggleKey]; persist(); refresh() end)
+    box.FocusLost:Connect(function()
+        local n = tonumber(box.Text)
+        if n then
+            n = math.clamp(math.floor(n + 0.5), minV, maxV)
+            state[valueKey] = n; box.Text = tostring(n); persist()
+        else
+            box.Text = tostring(state[valueKey])
+        end
+    end)
+    return b, box, refresh
+end
+
+-- ESP page
+local timerEspToggle = makeToggleRow(espPage, 0, "Timer ESP", "timerEsp", function(on)
+    if on then task.spawn(function() pcall(scanTimers) end) end
+    if not on then clearTimerGuis() end
+end)
+local playerEspToggle = makeToggleRow(espPage, ROW_H + GAP, "Player ESP", "espPlayerEsp", peSet)
+local brainrotEspToggle = makeToggleRow(espPage, 2 * (ROW_H + GAP), "Brainrots ESP", "brainrotEsp", function(on)
+    if on then brMake(); brlMake(); brScanNext = 0; brLastWarn = 0 end
+    if not on then brTarget = nil; brHide(); brlHide() end
+end)
+
+local brMinLabel = Instance.new("TextButton", espPage)
+brMinLabel.Size = UDim2.new(0.62, -12, 0, ROW_H); brMinLabel.Position = UDim2.new(0, 6, 0, 3 * (ROW_H + GAP))
+brMinLabel.BackgroundColor3 = Color3.fromRGB(255, 255, 255); brMinLabel.BackgroundTransparency = 0.1
+brMinLabel.TextColor3 = Color3.fromRGB(40, 140, 190)
+brMinLabel.Font = Enum.Font.GothamMedium; brMinLabel.TextSize = FONT_SZ
+brMinLabel.Text = "Min $/s (K/M/B)"; brMinLabel.AutoButtonColor = true
+Instance.new("UICorner", brMinLabel).CornerRadius = UDim.new(0, IS_MOBILE and 4 or 6)
+
+local brMinBox = Instance.new("TextBox", espPage)
+brMinBox.Size = UDim2.new(0.38, -12, 0, ROW_H); brMinBox.Position = UDim2.new(1, -6, 0, 3 * (ROW_H + GAP))
+brMinBox.AnchorPoint = Vector2.new(1, 0)
+brMinBox.BackgroundColor3 = Color3.fromRGB(255, 255, 255); brMinBox.BackgroundTransparency = 0.1
+brMinBox.TextColor3 = Color3.fromRGB(40, 140, 190)
+brMinBox.Font = Enum.Font.GothamBold; brMinBox.TextSize = FONT_SZ
+brMinBox.Text = fmt(state.brainrotMin); brMinBox.ClearTextOnFocus = false
+Instance.new("UICorner", brMinBox).CornerRadius = UDim.new(0, IS_MOBILE and 4 or 6)
+brMinBox.FocusLost:Connect(function()
+    local n = parseNum(brMinBox.Text)
+    if n then
+        n = math.max(0, n); state.brainrotMin = n
+        brMinBox.Text = fmt(n); persist(); brScanNext = 0
+    else
+        brMinBox.Text = fmt(state.brainrotMin)
+    end
+end)
+
+local brRarityRow = Instance.new("Frame", espPage)
+brRarityRow.Size = UDim2.new(1, -12, 0, ROW_H); brRarityRow.Position = UDim2.new(0, 6, 0, 4 * (ROW_H + GAP))
+brRarityRow.BackgroundTransparency = 1; brRarityRow.BorderSizePixel = 0
+local function makeRarityBtn(posX, label, key)
+    local b = Instance.new("TextButton", brRarityRow)
+    b.Size = UDim2.new(1/3, -2, 1, 0); b.Position = UDim2.new(posX, 0, 0, 0)
+    b.BackgroundColor3 = Color3.fromRGB(255, 255, 255); b.BackgroundTransparency = 0.1
+    b.TextColor3 = Color3.fromRGB(40, 140, 190)
+    b.Font = Enum.Font.GothamMedium; b.TextSize = IS_MOBILE and 9 or 12; b.Text = label
+    b.AutoButtonColor = true
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, IS_MOBILE and 4 or 6)
+    local function refresh()
+        if state.brainrotRarity[key] then
+            b.BackgroundColor3 = Color3.fromRGB(120, 210, 250); b.TextColor3 = Color3.fromRGB(255, 255, 255)
+        else
+            b.BackgroundColor3 = Color3.fromRGB(255, 255, 255); b.TextColor3 = Color3.fromRGB(40, 140, 190)
+        end
+    end
+    refresh()
+    b.MouseButton1Click:Connect(function()
+        state.brainrotRarity[key] = not state.brainrotRarity[key]
+        persist(); refresh(); brScanNext = 0
+    end)
+    return b, refresh
+end
+makeRarityBtn(0, "God", "God")
+makeRarityBtn(1/3, "Secret", "Secret")
+makeRarityBtn(2/3, "OG", "OG")
+
+-- Helper page
+makeToggleRow(helperPage, 0, "Anti Bee/Disco", "antiBee", nil)
+makeSpeedRow(helperPage, ROW_H + GAP, "Speed Boost", "speedBoostOn", "speedBoostVal", 25, 60)
+makeSpeedRow(helperPage, 2 * (ROW_H + GAP), "Stealing Speed", "stealSpeedOn", "stealSpeedVal", 20, 25)
+
+local function showTab(which)
+    mainPage.Visible = (which == "main"); helperPage.Visible = (which == "helper"); espPage.Visible = (which == "esp")
+    local function style(b, a)
+        if a then b.BackgroundColor3 = Color3.fromRGB(120, 210, 250); b.TextColor3 = Color3.fromRGB(255, 255, 255)
+        else b.BackgroundColor3 = Color3.fromRGB(255, 255, 255); b.TextColor3 = Color3.fromRGB(40, 140, 190) end
+    end
+    style(tabMainBtn, which == "main"); style(tabHelperBtn, which == "helper"); style(tabEspBtn, which == "esp")
+end
+showTab("main")
+tabMainBtn.MouseButton1Click:Connect(function() showTab("main") end)
+tabHelperBtn.MouseButton1Click:Connect(function() showTab("helper") end)
+tabEspBtn.MouseButton1Click:Connect(function() showTab("esp") end)
+
+-- Drag
+local dragging, dragStart, startPos = false, Vector3.zero, UDim2.new()
+title.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true; dragStart = input.Position; startPos = frame.Position
+    end
+end)
+UIS.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local d = input.Position - dragStart
+        frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+    end
+end)
+UIS.InputEnded:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+        dragging = false
+        state.px = frame.Position.X.Offset; state.py = frame.Position.Y.Offset
+        state.sx = frame.Position.X.Scale; state.sy = frame.Position.Y.Scale
+        persist()
+    end
+end)
+
+local awaitingKeyFor = nil
+if cloneKeyBtn then cloneKeyBtn.MouseButton1Click:Connect(function() awaitingKeyFor = "clone"; cloneKeyBtn.Text = "..." end) end
+if kickKeyBtn then kickKeyBtn.MouseButton1Click:Connect(function() awaitingKeyFor = "kick"; kickKeyBtn.Text = "..." end) end
+
+--==================== Instant Clone ====================
+local function findCloner()
+    local char = player.Character
+    if char then
+        for _, o in ipairs(char:GetChildren()) do
+            if o:IsA("Tool") and o.Name:lower():find("cloner", 1, true) then return o, true end
+        end
+    end
+    local bp = player:FindFirstChildOfClass("Backpack")
+    if bp then
+        for _, o in ipairs(bp:GetChildren()) do
+            if o:IsA("Tool") and o.Name:lower():find("cloner", 1, true) then return o, false end
+        end
+    end
+    return nil, false
+end
+local function getEquipped()
+    local char = player.Character
+    if not char then return nil end
+    for _, o in ipairs(char:GetChildren()) do if o:IsA("Tool") then return o end end
+end
+local function snapshotHum()
+    local set = {}
+    local function add(m) if m:IsA("Model") and m:FindFirstChildOfClass("Humanoid") then set[m] = true end end
+    for _, d in ipairs(workspace:GetChildren()) do
+        add(d)
+        if d:IsA("Model") or d:IsA("Folder") then for _, c in ipairs(d:GetChildren()) do add(c) end end
+    end
+    return set
+end
+local function findNewHum(before)
+    local function check(m)
+        if m:IsA("Model") and m:FindFirstChildOfClass("Humanoid") and not before[m] then return m end
+    end
+    for _, d in ipairs(workspace:GetChildren()) do
+        local r = check(d); if r then return r end
+        if d:IsA("Model") or d:IsA("Folder") then
+            for _, c in ipairs(d:GetChildren()) do r = check(c); if r then return r end end
+        end
+    end
+end
+
+local scanRoots = { pg }
+if CoreGui then table.insert(scanRoots, CoreGui) end
+local function isVisChain(o)
+    if not o or not o.Parent then return false end
+    local c = o
+    while c and c ~= game do
+        if c:IsA("GuiObject") then
+            if not c.Visible then return false end
+            if c.AbsoluteSize.X < 1 or c.AbsoluteSize.Y < 1 then return false end
+        elseif c:IsA("LayerCollector") then
+            if not c.Enabled then return false end
+        end
+        c = c.Parent
+    end
+    return true
+end
+local function resolveClick(o)
+    local c = o; local d = 0
+    while c and c ~= game and d < 10 do
+        if c:IsA("GuiButton") and isVisChain(c) then return c end
+        local ok, kids = pcall(function() return c:GetChildren() end)
+        if ok and kids then
+            for _, ch in ipairs(kids) do
+                if ch:IsA("GuiButton") and isVisChain(ch) then return ch end
+            end
+        end
+        if c:IsA("ScreenGui") or c:IsA("CoreGui") then break end
+        c = c.Parent; d = d + 1
+    end
+    return o
+end
+local function hasBoth(s)
+    if type(s) ~= "string" then return false end
+    local t = s:lower():gsub("%s+", " ")
+    return t:find("change", 1, true) ~= nil and t:find("clone", 1, true) ~= nil
+end
+local function checkLbl(o, loose)
+    if not (o:IsA("TextLabel") or o:IsA("TextButton")) then return nil end
+    local combined = o.Text or ""
+    if loose and o.Parent then
+        local ok, kids = pcall(function() return o.Parent:GetChildren() end)
+        if ok and kids and #kids <= 8 then
+            for _, ch in ipairs(kids) do
+                if ch ~= o and (ch:IsA("TextLabel") or ch:IsA("TextButton")) then
+                    combined = combined .. " " .. (ch.Text or "")
+                end
+            end
+        end
+    end
+    if hasBoth(combined) and isVisChain(o) then return resolveClick(o) end
+end
+local function scanChange(loose)
+    for _, root in ipairs(scanRoots) do
+        local ok, desc = pcall(function() return root:GetDescendants() end)
+        if ok and desc then
+            for _, d in ipairs(desc) do local r = checkLbl(d, loose); if r then return r end end
+        end
+    end
+end
+local function matchSubtree(root, loose)
+    if not root then return nil end
+    local r = checkLbl(root, loose); if r then return r end
+    local ok, desc = pcall(function() return root:GetDescendants() end)
+    if ok and desc then
+        for _, d in ipairs(desc) do r = checkLbl(d, loose); if r then return r end end
+    end
+end
+local function fireSignals(btn)
+    for _, sn in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down", "MouseButton1Up" }) do
+        local sig = btn[sn]
+        if sig then
+            if type(firesignal) == "function" then pcall(firesignal, sig) end
+            if type(getconnections) == "function" then
+                local ok, conns = pcall(getconnections, sig)
+                if ok and type(conns) == "table" then
+                    for _, c in ipairs(conns) do
+                        if type(c) == "table" and type(c.Fire) == "function" then pcall(c.Fire, c) end
+                    end
+                end
+            end
+        end
+    end
+end
+local function tryClick(target)
+    if not target or not target.Parent then return false end
+    local btn = resolveClick(target)
+    local guiObj = (btn and btn:IsA("GuiObject")) and btn or (target:IsA("GuiObject") and target or nil)
+    if not guiObj then return false end
+    if btn and btn:IsA("GuiButton") then
+        fireSignals(btn); task.wait(0.03)
+        if not isVisChain(target) then return true end
+    end
+    local center = guiObj.AbsolutePosition + guiObj.AbsoluteSize * 0.5
+    local inset = getInset()
+    for _, pos in ipairs({ center + inset, center }) do
+        pcall(function()
+            VirtualInputManager:SendMouseMoveEvent(pos.X, pos.Y, game)
+            task.wait(0.01)
+            VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+            task.wait(0.04)
+            VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+        end)
+        task.wait(0.04)
+        if not isVisChain(target) then return true end
+    end
+    return false
+end
+
+local cloning = false
+local function instantClone()
+    if cloning then return end
+    cloning = true; cloneBtn.Text = "Cloning..."
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local tool = findCloner()
+    if not hum or not tool then
+        mroxLog("Instant clone: cloner or humanoid missing.")
+        cloneBtn.Text = "Instant Clone"; cloning = false; return
+    end
+    local held = getEquipped()
+    if held and held ~= tool then hum:UnequipTools(); task.wait(0.06) end
+    if tool.Parent ~= char then hum:EquipTool(tool); task.wait(0.10) end
+    local beforeHum = snapshotHum()
+    local foundBtn = nil
+    local conns = {}
+    for _, root in ipairs(scanRoots) do
+        local ok, c = pcall(function()
+            return root.DescendantAdded:Connect(function(d)
+                if foundBtn then return end
+                task.delay(0.015, function()
+                    if foundBtn then return end
+                    local b = matchSubtree(d, true); if b then foundBtn = b end
+                end)
+            end)
+        end)
+        if ok and c then table.insert(conns, c) end
+    end
+    pcall(function() tool:Activate() end)
+    local deadline = tick() + 6
+    local lastScan = 0
+    while tick() < deadline and not foundBtn do
+        if tick() - lastScan > 0.12 then
+            lastScan = tick()
+            local b = scanChange(false) or scanChange(true)
+            if b then foundBtn = b break end
+        end
+        task.wait(0.02)
+    end
+    for _, c in ipairs(conns) do c:Disconnect() end
+    local cdl = tick() + 3
+    while tick() < cdl do
+        if findNewHum(beforeHum) then break end
+        task.wait(0.05)
+    end
+    if foundBtn then
+        for _ = 1, 5 do
+            if not isVisChain(foundBtn) then break end
+            tryClick(foundBtn); task.wait(0.05)
+            if not isVisChain(foundBtn) then break end
+            local b2 = scanChange(false) or scanChange(true)
+            if b2 then foundBtn = b2 end
+        end
+    else
+        mroxLog("'Change With Clone' button not found.")
+    end
+    if tool.Parent == char then hum:UnequipTools() end
+    cloneBtn.Text = "Instant Clone"; cloning = false
+end
+
+local kicked = false
+local function doKick()
+    if kicked then return end
+    kicked = true
+    queueReload()
+    pcall(function() game:Shutdown() end)
+    task.wait(1.5)
+    pcall(function() player:Kick("") end)
+end
+cloneBtn.MouseButton1Click:Connect(instantClone)
+kickBtn.MouseButton1Click:Connect(doKick)
+
+if state.espPlayerEsp then peSet(true) end
+if state.timerEsp then task.spawn(function() pcall(scanTimers) end) end
+if state.brainrotEsp then brMake(); brlMake() end
+brScanNext = 0
+
+UIS.InputBegan:Connect(function(input, gp)
+    if awaitingKeyFor then
+        if input.KeyCode == Enum.KeyCode.Escape then
+            if awaitingKeyFor == "kick" and kickKeyBtn then kickKeyBtn.Text = state.kickKey
+            elseif cloneKeyBtn then cloneKeyBtn.Text = state.cloneKey end
+            awaitingKeyFor = nil; return
+        end
+        if input.KeyCode ~= Enum.KeyCode.Unknown then
+            if awaitingKeyFor == "kick" then state.kickKey = input.KeyCode.Name; if kickKeyBtn then kickKeyBtn.Text = state.kickKey end
+            else state.cloneKey = input.KeyCode.Name; if cloneKeyBtn then cloneKeyBtn.Text = state.cloneKey end end
+            awaitingKeyFor = nil; persist()
+        end
+        return
+    end
+    if gp then return end
+    local kb = Enum.KeyCode[state.kickKey]; if kb and input.KeyCode == kb then doKick() return end
+    local cb = Enum.KeyCode[state.cloneKey]; if cb and input.KeyCode == cb then instantClone() end
+end)
+
+--==================== Anti Bee/Disco ====================
+local ab = { captured = false }
+
+local function captureAB()
+    ab.captured = true
+    ab.lighting = {
+        Ambient = Lighting.Ambient, OutdoorAmbient = Lighting.OutdoorAmbient,
+        ColorShift_Top = Lighting.ColorShift_Top, ColorShift_Bottom = Lighting.ColorShift_Bottom,
+        Brightness = Lighting.Brightness, ExposureCompensation = Lighting.ExposureCompensation,
+        EnvironmentDiffuseScale = Lighting.EnvironmentDiffuseScale,
+        EnvironmentSpecularScale = Lighting.EnvironmentSpecularScale,
+        ClockTime = Lighting.ClockTime,
+    }
+    ab.cc = {}
+    for _, ch in ipairs(Lighting:GetChildren()) do
+        if ch:IsA("ColorCorrectionEffect") then
+            ab.cc[ch] = { Saturation = ch.Saturation, Contrast = ch.Contrast, Brightness = ch.Brightness, TintColor = ch.TintColor }
+        elseif ch:IsA("Atmosphere") then
+            ab.atmo = { Density = ch.Density, Offset = ch.Offset, Color = ch.Color, Decay = ch.Decay, Glare = ch.Glare, Haze = ch.Haze }
+        elseif ch:IsA("BloomEffect") then
+            ab.bloom = { Intensity = ch.Intensity, Size = ch.Size, Threshold = ch.Threshold }
+        elseif ch:IsA("BlurEffect") then
+            ab.blur = { Size = ch.Size, Enabled = ch.Enabled }
+        end
+    end
+    local cam = workspace.CurrentCamera
+    ab.fov = cam and cam.FieldOfView or 70
+    ab.sens = UIS.MouseDeltaSensitivity
+    if ab.sens <= 0 then ab.sens = 1 end
+end
+local function restoreAB()
+    if not ab.captured then return end
+    ab.captured = false
+    if ab.lighting then for k, v in pairs(ab.lighting) do pcall(function() Lighting[k] = v end) end end
+    local cam = workspace.CurrentCamera
+    if cam and ab.fov then pcall(function() cam.FieldOfView = ab.fov end) end
+    if ab.sens then pcall(function() UIS.MouseDeltaSensitivity = ab.sens end) end
+    if ab.cc then
+        for obj, props in pairs(ab.cc) do
+            if obj and obj.Parent then for k, v in pairs(props) do pcall(function() obj[k] = v end) end end
+        end
+    end
+    if ab.atmo then
+        for _, ch in ipairs(Lighting:GetChildren()) do
+            if ch:IsA("Atmosphere") then for k, v in pairs(ab.atmo) do pcall(function() ch[k] = v end) end end
+        end
+    end
+    if ab.bloom then
+        for _, ch in ipairs(Lighting:GetChildren()) do
+            if ch:IsA("BloomEffect") then for k, v in pairs(ab.bloom) do pcall(function() ch[k] = v end) end end
+        end
+    end
+    if ab.blur then
+        for _, ch in ipairs(Lighting:GetChildren()) do
+            if ch:IsA("BlurEffect") then for k, v in pairs(ab.blur) do pcall(function() ch[k] = v end) end end
+        end
+    end
+end
+
+local function neutralizeLighting()
+    if not ab.captured then return end
+    if ab.lighting then
+        for k, v in pairs(ab.lighting) do
+            local cur = Lighting[k]
+            if typeof(cur) == "number" and typeof(v) == "number" then
+                if math.abs(cur - v) > 0.001 then pcall(function() Lighting[k] = v end) end
+            elseif cur ~= v then pcall(function() Lighting[k] = v end) end
+        end
+    end
+    for _, ch in ipairs(Lighting:GetChildren()) do
+        if ch:IsA("ColorCorrectionEffect") then
+            if ab.cc[ch] then
+                local props = ab.cc[ch]
+                for k, v in pairs(props) do
+                    local ok, cur = pcall(function() return ch[k] end)
+                    if ok and cur ~= v then pcall(function() ch[k] = v end) end
+                end
+            else
+                if ch.Saturation ~= 0 then pcall(function() ch.Saturation = 0 end) end
+                if ch.Contrast ~= 0 then pcall(function() ch.Contrast = 0 end) end
+                if ch.Brightness ~= 0 then pcall(function() ch.Brightness = 0 end) end
+                if ch.TintColor ~= Color3.fromRGB(255, 255, 255) then pcall(function() ch.TintColor = Color3.fromRGB(255, 255, 255) end) end
+            end
+        elseif ch:IsA("BlurEffect") then
+            if ch.Size ~= 0 then pcall(function() ch.Size = 0 end) end
+            if ch.Enabled then pcall(function() ch.Enabled = false end) end
+        elseif ch:IsA("DepthOfFieldEffect") then
+            pcall(function()
+                if ch.FarIntensity ~= 0 then ch.FarIntensity = 0 end
+                if ch.NearIntensity ~= 0 then ch.NearIntensity = 0 end
+            end)
+        elseif ch:IsA("SunRaysEffect") then
+            if ch.Intensity ~= 0 then pcall(function() ch.Intensity = 0 end) end
+        elseif ch:IsA("Atmosphere") and ab.atmo then
+            for k, v in pairs(ab.atmo) do
+                local ok, cur = pcall(function() return ch[k] end)
+                if ok and cur ~= v then pcall(function() ch[k] = v end) end
+            end
+        elseif ch:IsA("BloomEffect") and ab.bloom then
+            for k, v in pairs(ab.bloom) do
+                local ok, cur = pcall(function() return ch[k] end)
+                if ok and cur ~= v then pcall(function() ch[k] = v end) end
+            end
+        end
+    end
+    local cam = workspace.CurrentCamera
+    if cam and ab.fov and math.abs(cam.FieldOfView - ab.fov) > 0.01 then
+        pcall(function() cam.FieldOfView = ab.fov end)
+    end
+    local ms = UIS.MouseDeltaSensitivity
+    if ms <= 0 or (ab.sens and math.abs(ms - ab.sens) > 0.001) then
+        pcall(function() UIS.MouseDeltaSensitivity = ab.sens or 1 end)
+    end
+end
+
+Lighting.DescendantAdded:Connect(function(d)
+    if not state.antiBee then return end
+    if d:IsA("BlurEffect") then pcall(function() d.Size = 0; d.Enabled = false end)
+    elseif d:IsA("ColorCorrectionEffect") then
+        pcall(function() d.Saturation = 0; d.Contrast = 0; d.Brightness = 0; d.TintColor = Color3.fromRGB(255,255,255) end)
+    elseif d:IsA("DepthOfFieldEffect") then pcall(function() d.FarIntensity = 0; d.NearIntensity = 0 end)
+    elseif d:IsA("SunRaysEffect") then pcall(function() d.Intensity = 0 end) end
+end)
+
+local function enforceCameraMode()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    if cam.CameraType ~= Enum.CameraType.Custom then
+        pcall(function() cam.CameraType = Enum.CameraType.Custom end)
+    end
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum and cam.CameraSubject ~= hum then
+        pcall(function() cam.CameraSubject = hum end)
+    end
+    local fov = cam.FieldOfView
+    if fov < 10 then
+        pcall(function() cam.FieldOfView = 10 end)
+    elseif fov > 100 then
+        pcall(function() cam.FieldOfView = 100 end)
+    end
+end
+
+-- [FIX] WalkSpeedを上書きしない（speedBoostOn時のみ）
+local function applyAntiBeeMovement()
+    if IS_MOBILE then return end
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return end
+    if hum.PlatformStand then hum.PlatformStand = false end
+    if hum.Sit then hum.Sit = false end
+    if not hum.AutoRotate then hum.AutoRotate = true end
+    if state.speedBoostOn then
+        local target = state.speedBoostVal
+        if math.abs(hum.WalkSpeed - target) > 0.01 then
+            hum.WalkSpeed = target
+        end
+    end
+    if UIS:GetFocusedTextBox() then return end
+    local f = (UIS:IsKeyDown(Enum.KeyCode.W) and 1 or 0) - (UIS:IsKeyDown(Enum.KeyCode.S) and 1 or 0)
+    local r = (UIS:IsKeyDown(Enum.KeyCode.D) and 1 or 0) - (UIS:IsKeyDown(Enum.KeyCode.A) and 1 or 0)
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local lv = cam.CFrame.LookVector
+    local fwd = Vector3.new(lv.X, 0, lv.Z)
+    if fwd.Magnitude < 0.001 then fwd = Vector3.new(0, 0, -1) else fwd = fwd.Unit end
+    local rv = cam.CFrame.RightVector
+    local rgt = Vector3.new(rv.X, 0, rv.Z)
+    if rgt.Magnitude < 0.001 then rgt = Vector3.new(1, 0, 0) else rgt = rgt.Unit end
+    local mv = fwd * f + rgt * r
+    if mv.Magnitude > 0 then mv = mv.Unit end
+    hum:Move(mv, false)
+    if UIS:IsKeyDown(Enum.KeyCode.Space) then hum.Jump = true end
+end
+
+RunService:BindToRenderStep("MroxAB_Pre", 0, function()
+    if not state.antiBee then return end
+    if UIS.MouseDeltaSensitivity <= 0 then
+        pcall(function() UIS.MouseDeltaSensitivity = 1 end)
+    end
+end)
+
+-- [FIX] neutralizeLighting の頻度を0.2秒に間引き（FPS対策）
+local lastNeutralize = 0
+RunService:BindToRenderStep("MroxAB_Last", Enum.RenderPriority.Last.Value, function()
+    if not state.antiBee then
+        if ab.captured then restoreAB() end
+        return
+    end
+    if not ab.captured then captureAB() end
+    local now = tick()
+    if now - lastNeutralize > 0.2 then
+        lastNeutralize = now
+        neutralizeLighting()
+    end
+    enforceCameraMode()
+    applyAntiBeeMovement()
+end)
+
+--==================== Backpack Detection & Speeds ====================
+local function isBackpackOpen()
+    local function checkRoot(root)
+        if not root then return false end
+        local direct = root:FindFirstChild("Backpack")
+        if direct then
+            if direct:IsA("ScreenGui") or direct:IsA("LayerCollector") then
+                if direct.Enabled then return true end
+            elseif direct:IsA("GuiObject") then
+                if isVisChain(direct) then return true end
+            end
+        end
+        for _, ch in ipairs(root:GetChildren()) do
+            if ch:IsA("ScreenGui") or ch:IsA("Folder") then
+                local nm = ch.Name:lower()
+                if nm:find("backpack", 1, true) or nm:find("inventory", 1, true) then
+                    if ch:IsA("ScreenGui") then
+                        if ch.Enabled then return true end
+                    else
+                        for _, sub in ipairs(ch:GetChildren()) do
+                            if sub:IsA("GuiObject") and isVisChain(sub) then return true end
+                        end
+                    end
+                end
+            end
+        end
+        return false
+    end
+    if checkRoot(pg) then return true end
+    if CoreGui and checkRoot(CoreGui) then return true end
+    return false
+end
+
+RunService.Heartbeat:Connect(function()
+    if state.antiBee then return end
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    if isBackpackOpen() then
+        if state.stealSpeedOn and math.abs(hum.WalkSpeed - state.stealSpeedVal) > 0.01 then
+            hum.WalkSpeed = state.stealSpeedVal
+        end
+    else
+        if state.speedBoostOn and math.abs(hum.WalkSpeed - state.speedBoostVal) > 0.01 then
+            hum.WalkSpeed = state.speedBoostVal
+        end
+    end
+end)
+
+--==================== Timer Scan Loop (1秒間隔に間引き) ====================
+task.spawn(function()
+    while true do
+        task.wait(1.0)
+        if state.timerEsp then
+            pcall(scanTimers)
+        end
+    end
+end)
+
+--==================== Brainrot Scan Loop (1秒間隔に間引き) ====================
+task.spawn(function()
+    while true do
+        task.wait(1.0)
+        if state.brainrotEsp and tick() >= brScanNext then
+            brScanNext = tick() + 1.0
+            local ok, err = pcall(scanBrainrots)
+            if not ok then
+                mroxLog("scanBrainrots error: " .. tostring(err))
+            end
+        end
+    end
+end)
+
+--==================== Brainrot Render Loop ====================
+RunService.RenderStepped:Connect(function()
+    if not state.brainrotEsp then brHide(); brlHide(); return end
+    if not BR.ready then return end
+    local t = brTarget
+    if not t or not t.owner or not t.owner.Parent or not t.part or not t.part.Parent then
+        brHide(); brlHide(); return
+    end
+    if brHL then
+        brHL.Enabled = true; brHL.Adornee = t.owner
+    end
+    if brBB then
+        brBB.Enabled = true; brBB.Adornee = t.part
+        if brName then brName.Text = t.name end
+        if brVal then
+            local rar = t.rarity == "God" and "Brainrot God" or t.rarity
+            brVal.Text = string.format("$%s/s  [%s]", fmt(t.earnings), rar)
+        end
+    end
+    local s1 = headToScreen()
+    local targetPos = t.part.Position + Vector3.new(0, t.part.Size.Y * 0.5 + 3, 0)
+    local s2 = worldToScreen(targetPos)
+    if not s2 then
+        local hp = headWorldPos()
+        if hp then
+            local _, e2 = clipAndProject(hp, targetPos)
+            s2 = e2
+        end
+    end
+    if s1 and s2 then brlDraw(s1, s2) else brlHide() end
+end)
